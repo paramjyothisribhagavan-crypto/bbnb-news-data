@@ -1,0 +1,29 @@
+name: BBNB snapshot
+on:
+  schedule:
+    - cron: "*/20 * * * *"
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: snapshot
+  cancel-in-progress: false
+jobs:
+  snapshot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: pip-${{ runner.os }}-v1
+      - name: Build and publish snapshot
+        env:
+          BBNB_DEPLOY_KEY: ${{ secrets.BBNB_DEPLOY_KEY }}
+          BBNB_API_ENV: ${{ secrets.BBNB_API_ENV }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash snapshot/run.sh
