@@ -5,6 +5,7 @@ on:
   workflow_dispatch:
 permissions:
   contents: write
+  actions: write
 concurrency:
   group: snapshot
   cancel-in-progress: false
@@ -27,3 +28,17 @@ jobs:
           BBNB_API_ENV: ${{ secrets.BBNB_API_ENV }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: bash snapshot/run.sh
+  next:
+    # owner 2026-12-23 (site news stuck 6 h): GitHub skips most */20 crons, so each run starts the next one ~15 min later
+    needs: snapshot
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Queue next snapshot
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          sleep 720
+          n=$(gh run list -R "$GITHUB_REPOSITORY" -w snapshot.yml -s queued --json databaseId -q length)
+          [ "$n" = "0" ] && gh workflow run snapshot.yml -R "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" || echo "already queued"
