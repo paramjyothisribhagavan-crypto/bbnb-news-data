@@ -86,6 +86,15 @@ async def main():
                                     # no audio in the snapshot: the page reads the story with its own voice
                                     it.pop("audio_url", None); it["ready"] = False
                                 d["ready"] = 0
+                            qs = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(p).query))
+                            if urllib.parse.urlsplit(p).path == "/api/news" and qs.get("category") and isinstance(d, dict):
+                                # validation: a topic list keeps only stories of that topic (2026-12-24)
+                                C = qs["category"].lower()
+                                arts = d.get("articles") or []
+                                d["articles"] = [a for a in arts if str(a.get("category", "")).lower() == C]
+                                d["total"] = len(d["articles"]); d["category_applied"] = C
+                                if len(d["articles"]) != len(arts):
+                                    stats.setdefault("category_dropped", {})[C] = len(arts) - len(d["articles"])
                             k = canonical(p)
                             f = fname(k)
                             with open(OUT + "/" + f, "w") as fh:

@@ -106,7 +106,8 @@ async function handleGet(url, ctx, req) {
   if (!body) return readOnly();
   body = body.split(MARK).join(origin);
   const limit = parseInt(url.searchParams.get("limit") || "0", 10);
-  if (limit > 0 || filterCat) {
+  const topicPage = p === "/api/news" && TOPIC.has(cat) && !url.searchParams.get("query");
+  if (limit > 0 || filterCat || topicPage) {
     try {
       const d = JSON.parse(body);
       for (const f of ["articles", "items", "news"]) {
@@ -117,6 +118,7 @@ async function handleGet(url, ctx, req) {
           }
           if (limit > 0) d[f] = d[f].slice(0, limit);
           if (typeof d.total === "number") d.total = d[f].length;
+          if (topicPage) { d.category_applied = cat; d.data_complete = !filterCat; } // filterCat = no topic snapshot yet
         }
       }
       body = JSON.stringify(Array.isArray(d) && limit > 0 ? d.slice(0, limit) : d);
