@@ -51,6 +51,10 @@ def jobs():
               f"/api/news/national?limit=20&language={L}", f"/api/news?category=india&language={L}&limit=40",
               f"/api/news?language={L}&limit=40", f"/api/teachings/today?language={L}",
               f"/api/news/playlist?kind=article&language={L}&category=india&limit=15&prepare=0"]
+    # 2026-12-24 (owner: category pages showed state news in snapshot mode): each topic page's own list (English;
+    # the Worker falls back to it for other languages and for ?location=)
+    for C in ("politics", "business", "technology", "entertainment", "sports", "science", "health", "world"):
+        j += [f"/api/news?category={C}&language=en&limit=40"]
     for S, nat in STATES.items():
         for L in dict.fromkeys([nat, "en"]):
             j += [f"/api/news?location={S}&language={L}&limit=40",

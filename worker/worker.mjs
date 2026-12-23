@@ -85,6 +85,15 @@ async function handleGet(url, ctx, req) {
   let filterCat = null;
   const lang = url.searchParams.get("language");
   if (!body && lang && lang !== "en") body = await snap(p, params.map(([k, v]) => [k, k === "language" ? "en" : v]));
+  const TOPIC = new Set(["general", "india", "world", "politics", "business", "technology", "entertainment", "sports", "science", "health"]);
+  const cat = (url.searchParams.get("category") || "").toLowerCase();
+  if (!body && p === "/api/news" && TOPIC.has(cat)) {
+    // 2026-12-24 (owner: Business/Technology/Sports pages showed state news): a topic page reads the topic's own
+    // snapshot (saved without location), never the state's list
+    const noLoc = params.filter(([k]) => k !== "location");
+    body = (await snap(p, noLoc)) || (lang && lang !== "en" ? await snap(p, noLoc.map(([k, v]) => [k, k === "language" ? "en" : v])) : null);
+    if (!body) filterCat = cat;
+  }
   if (!body && p === "/api/news" && url.searchParams.get("category")) {
     // category page for a state: the state's list filtered to that category
     filterCat = url.searchParams.get("category").toLowerCase();
@@ -104,7 +113,7 @@ async function handleGet(url, ctx, req) {
         if (d && Array.isArray(d[f])) {
           if (filterCat) {
             const only = d[f].filter((a) => String(a.category || "").toLowerCase() === filterCat);
-            if (only.length >= 4) d[f] = only;
+            if (only.length >= 4 || TOPIC.has(filterCat)) d[f] = only; // a topic page never shows other news
           }
           if (limit > 0) d[f] = d[f].slice(0, limit);
           if (typeof d.total === "number") d.total = d[f].length;
