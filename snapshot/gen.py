@@ -75,6 +75,18 @@ HERO_REGIONS = json.loads('{"US": {"lang": "en", "hl": "en-US", "ceid": "US:en",
 # Google News link -> publisher page -> og:image -> validate size/dimensions -> store direct image_url in
 # hero/<CC>.json. The browser then loads the publisher CDN photo directly (instant, real). Slides whose
 # photo cannot be verified are dropped when enough verified slides remain for that country.
+# 2026-12-30: NP/LK are Phase-1 countries but had no hero regions (hero/NP.json + hero/LK.json 404,
+# so selecting Nepal/Sri Lanka showed no hero photos at all). Add their provinces like other countries.
+HERO_REGIONS.setdefault("NP", {"lang": "ne", "hl": "ne", "ceid": "NP:ne", "regions": [
+    ["KOS", "Koshi Province"], ["MAD", "Madhesh Province"], ["BAG", "Bagmati Province"],
+    ["GAN", "Gandaki Province"], ["LUM", "Lumbini Province"], ["KAR", "Karnali Province"],
+    ["SUD", "Sudurpashchim Province"]]})
+HERO_REGIONS.setdefault("LK", {"lang": "en", "hl": "en-LK", "ceid": "LK:en", "regions": [
+    ["WP", "Western Province Sri Lanka"], ["CP", "Central Province Sri Lanka"],
+    ["SP", "Southern Province Sri Lanka"], ["NP", "Northern Province Sri Lanka"],
+    ["EP", "Eastern Province Sri Lanka"], ["NWP", "North Western Province Sri Lanka"],
+    ["NCP", "North Central Province Sri Lanka"], ["UVA", "Uva Province Sri Lanka"],
+    ["SAB", "Sabaragamuwa Province Sri Lanka"]]})
 _HERO_BAD_IMG = None
 async def _hero_photo(c, a, sem):
     import re as _re
@@ -135,18 +147,40 @@ async def _hero_photo(c, a, sem):
         except Exception:  # noqa: BLE001 - unverified slide is dropped/filtered later, never fatal
             return
 
+# Phase-1 countries (owner 2026-12-30: selecting a country must show its states + real hero photos
+# like India). These resolve FIRST and in parallel; previously countries were processed one-by-one
+# alphabetically inside a 420s budget, so late-alphabet countries (US/RU/SA/SG/ZA) got 0 photos.
+HERO_PHASE1 = "IN US GB CA AU DE FR JP CN RU BR ZA AE SA SG MY NZ KR IT ES NL PK BD NP LK".split()
+
+
 async def _hero_resolve_photos(c, by_country):
-    """by_country: {cc: [articles]} mutated in place. IN first (owner's audience), then the rest within a
-    time budget; previous snapshot's verified photos are reused by article_id so each run only resolves new
-    stories. Env: HERO_IMG_BUDGET_S (default 420), HERO_IMG_PER_COUNTRY (default 60, IN = all)."""
-    budget = float(os.environ.get("HERO_IMG_BUDGET_S", "420"))
-    per_country = int(os.environ.get("HERO_IMG_PER_COUNTRY", "60"))
+    """by_country: {cc: [articles]} mutated in place. Phase-1 countries first, all in parallel
+    (shared semaphore), then the rest with whatever budget remains. Previous snapshot's verified
+    photos are reused by article_id. Candidates are picked round-robin by state so every state gets
+    a verified photo before any state gets a second. Env: HERO_IMG_BUDGET_S (default 780),
+    HERO_IMG_PER_COUNTRY (default 90 for Phase-1, 40 for others, IN = all)."""
+    budget = float(os.environ.get("HERO_IMG_BUDGET_S", "780"))
+    per_country = int(os.environ.get("HERO_IMG_PER_COUNTRY", "90"))
     deadline = time.time() + budget
-    sem = asyncio.Semaphore(12)
-    order = sorted(by_country, key=lambda cc: (cc != "IN", cc))
-    for cc in order:
+    sem = asyncio.Semaphore(24)
+
+    def round_robin(arts, cap):
+        by_state = {}
+        for a in arts:
+            by_state.setdefault(a.get("state"), []).append(a)
+        out, i = [], 0
+        while len(out) < cap:
+            added = False
+            for lst in by_state.values():
+                if i < len(lst) and len(out) < cap:
+                    out.append(lst[i]); added = True
+            if not added:
+                break
+            i += 1
+        return out
+
+    async def one_country(cc, cap):
         arts = by_country[cc]
-        # reuse last run's verified photo for the same story (data branch is force-pushed, read it back)
         try:
             r = await c.get(f"https://raw.githubusercontent.com/paramjyothisribhagavan-crypto/bbnb-news-data/data/hero/{cc}.json", timeout=15)
             if r.status_code == 200:
@@ -159,16 +193,18 @@ async def _hero_resolve_photos(c, by_country):
                             a["publisher_url"] = old["publisher_url"]
         except Exception:  # noqa: BLE001
             pass
-        todo = [a for a in arts if not a.get("image_url")]
-        if cc != "IN":
-            todo = todo[:per_country]
-        if todo and time.time() < deadline:
+        # two passes: first cap candidates; if too few verified, try the next batch too
+        for pass_cap in (cap, cap * 2):
+            todo = round_robin([a for a in arts if not a.get("image_url")], pass_cap)
+            if not todo or time.time() >= deadline:
+                break
             try:
                 await asyncio.wait_for(asyncio.gather(*(_hero_photo(c, a, sem) for a in todo)),
                                        timeout=max(1, deadline - time.time()))
             except asyncio.TimeoutError:
                 pass
-        # a photo shared by several stories is a site default/banner, not a story photo
+            if sum(1 for a in arts if a.get("image_url")) >= 20:
+                break
         uses = {}
         for a in arts:
             if a.get("image_url"):
@@ -178,10 +214,19 @@ async def _hero_resolve_photos(c, by_country):
                 a.pop("image_url", None)
         verified = [a for a in arts if a.get("image_url")]
         states = {a.get("state") for a in verified}
-        # owner: every hero slide real. Drop unverified slides when coverage stays broad.
-        if len(verified) >= 20 and len(states) >= min(10, len({a.get("state") for a in arts})):
+        total_states = len({a.get("state") for a in arts})
+        # owner: every hero slide real + instant. Drop unverified slides once >=12 verified
+        # (frontend hero threshold) with broad state coverage; never show placeholder slides.
+        if len(verified) >= 12 and len(states) >= min(8, total_states):
             by_country[cc] = verified
         print(f"hero {cc}: {len(verified)}/{len(arts)} verified real photos, {len(states)} states")
+
+    phase1 = [cc for cc in HERO_PHASE1 if cc in by_country]
+    rest = [cc for cc in sorted(by_country) if cc not in HERO_PHASE1]
+    await asyncio.gather(*(one_country(cc, len(by_country[cc]) if cc == "IN" else per_country)
+                           for cc in phase1))
+    if rest and time.time() < deadline:
+        await asyncio.gather(*(one_country(cc, 40) for cc in rest))
 
 
 async def hero_regions(c):
