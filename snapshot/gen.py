@@ -87,13 +87,138 @@ HERO_REGIONS.setdefault("LK", {"lang": "en", "hl": "en-LK", "ceid": "LK:en", "re
     ["EP", "Eastern Province Sri Lanka"], ["NWP", "North Western Province Sri Lanka"],
     ["NCP", "North Central Province Sri Lanka"], ["UVA", "Uva Province Sri Lanka"],
     ["SAB", "Sabaragamuwa Province Sri Lanka"]]})
+# 2026-12-30 clarity fix (owner: all countries clear + real hero images): collect EVERY image
+# candidate on the publisher page (og/twitter meta, JSON-LD, srcset, lazy <img>), verify each
+# one's real dimensions, keep the largest. Prefer >=1200px wide, accept >=800px; thin countries
+# (AU/AE/LK/NP, few verified photos) fall back to >=600px so their hero still fills with real
+# photos instead of placeholders. AU/AE/LK additionally get AMP-page + CDN-upscale fallbacks
+# (paywalls/bot-walls/thumbnail CDNs are why those three were thin: AU 9/34, AE 15/33, LK 4/10).
 _HERO_BAD_IMG = None
+_HERO_THIN = {"AU", "AE", "LK", "NP"}       # 600px fallback accepted
+_HERO_FALLBACK = {"AU", "AE", "LK"}         # AMP + upscale + loose content-type fallbacks
+
+
+def _hero_candidates(html, base, cc):
+    """Ordered, deduped image candidate URLs from a publisher page (best hints first, capped)."""
+    import html as _h, re as _re
+    found = []  # (priority, hinted_width, url); lower priority = more likely the story photo
+
+    def add(pri, url, hint=0):
+        if not url:
+            return
+        url = urllib.parse.urljoin(base, _h.unescape(str(url).strip()))
+        if (url.startswith("http") and not _HERO_BAD_IMG.search(url)
+                and not _re.search(r"\.(svg|gif|ico)(\?|$)", url, _re.I)):
+            found.append((pri, hint or 0, url))
+
+    # meta og:image / twitter:image (attributes in any order) + <link rel="image_src">
+    for tag in _re.findall(r"<(?:meta|link)\b[^>]*>", html, _re.I):
+        attrs = {k.lower(): v for k, v in _re.findall(r'([\w:-]+)\s*=\s*["\']([^"\']*)["\']', tag)}
+        key = (attrs.get("property") or attrs.get("name") or attrs.get("rel") or "").lower()
+        if key in ("og:image", "og:image:url", "og:image:secure_url", "image_src"):
+            add(0, attrs.get("content") or attrs.get("href"))
+        elif key in ("twitter:image", "twitter:image:src"):
+            add(2, attrs.get("content"))
+    # JSON-LD image/thumbnailUrl (string, list, or {"url"|"contentUrl", "width"})
+    for blob in _re.findall(r'<script[^>]+application/ld\+json[^>]*>(.*?)</script>', html, _re.I | _re.S):
+        try:
+            stack = [json.loads(blob.strip())]
+        except Exception:  # noqa: BLE001 - broken JSON-LD on the page, other candidates still count
+            continue
+        while stack:
+            x = stack.pop()
+            if isinstance(x, dict):
+                for k, v in x.items():
+                    if k in ("image", "thumbnailUrl"):
+                        for u in (v if isinstance(v, list) else [v]):
+                            if isinstance(u, dict):
+                                hint = u.get("width")
+                                add(1, u.get("url") or u.get("contentUrl"),
+                                    int(hint) if str(hint or "").isdigit() else 0)
+                            else:
+                                add(1, u)
+                    elif isinstance(v, (dict, list)):
+                        stack.append(v)
+            elif isinstance(x, list):
+                stack += x
+    # srcset: largest entry per <img>/<source>. Plain/lazy <img> src only for fallback
+    # countries (elsewhere it is usually a related-story thumb and burns verification budget).
+    for tag in _re.findall(r"<(?:img|source)\b[^>]*>", html, _re.I):
+        attrs = {k.lower(): v for k, v in _re.findall(r'([\w:-]+)\s*=\s*["\']([^"\']*)["\']', tag)}
+        ss = attrs.get("srcset") or attrs.get("data-srcset") or ""
+        entries = [(u.rstrip(","), int(w)) for u, w in _re.findall(r"(\S+)\s+(\d+)w\b", ss)]
+        if entries:
+            url, hint = max(entries, key=lambda e: e[1])
+            add(3, url, hint)
+        elif ss.split():
+            add(3, ss.split()[0].rstrip(","))
+        elif cc in _HERO_FALLBACK:
+            add(4, attrs.get("data-src") or attrs.get("data-lazy-src")
+                or attrs.get("data-original") or attrs.get("src"))
+    # AU/AE/LK: thumbnail CDN -> also ask the same CDN for a hero-size variant. The original
+    # stays in the list and the variant is verified like any candidate, so a 403/404 on a
+    # signed/unknown CDN costs one header read, never the photo.
+    if cc in _HERO_FALLBACK:
+        for pri, _hint, url in list(found):
+            u = urllib.parse.urlsplit(url)
+            q = [(k, "1600" if k.lower() in ("w", "width", "imgwidth", "maxwidth") else v)
+                 for k, v in urllib.parse.parse_qsl(u.query)]
+            path = _re.sub(r"/(\d{3,4})x(\d{3,4})/", "/1600x900/", u.path)
+            path = _re.sub(r"([_-])(\d{3,4})x(\d{3,4})(\.\w+)$", r"\g<1>1600x900\g<4>", path)
+            var = urllib.parse.urlunsplit((u.scheme, u.netloc, path, urllib.parse.urlencode(q), ""))
+            if var != url:
+                add(pri, var, 1600)
+    found.sort(key=lambda t: (t[0], -t[1]))
+    seen, out = set(), []
+    for _pri, _hint, url in found:
+        if url not in seen:
+            seen.add(url)
+            out.append(url)
+    return out[:10 if cc in _HERO_FALLBACK else 6]
+
+
+async def _hero_verify(c, img, headers, cc):
+    """(w, h) if img is a real, hero-shaped photo, else None. Header-only read (<=96KB):
+    PIL reads dimensions from the header, so verifying several candidates stays cheap."""
+    try:
+        async with c.stream("GET", img, headers=headers, timeout=8) as ir:
+            if ir.status_code != 200:
+                return None
+            ct = (ir.headers.get("content-type") or "").lower()
+            if not ct.startswith("image/") and not (
+                    cc in _HERO_FALLBACK and ct in ("", "application/octet-stream")):
+                return None
+            total = int(ir.headers.get("content-length") or 0)
+            if 0 < total < 8_000:
+                return None
+            data = b""
+            async for chunk in ir.aiter_bytes():
+                data += chunk
+                if len(data) >= 96_000:
+                    break
+        if len(data) < 8_000 and total < 8_000:
+            return None  # tiny file = icon/placeholder, whatever its claimed dimensions
+        from PIL import Image
+        w, h = Image.open(io.BytesIO(data)).size
+        if w < 600 or h < 300 or w / max(h, 1) > 3.2:
+            return None
+        return w, h
+    except Exception:  # noqa: BLE001 - a dead candidate just loses to the next one
+        return None
+
+
 async def _hero_photo(c, a, sem):
     import re as _re
     global _HERO_BAD_IMG
     if _HERO_BAD_IMG is None:
         _HERO_BAD_IMG = _re.compile(r"(logo|placeholder|no[-_]?image|default|favicon|sprite|blank|1x1|pixel|/icons?/|icon[-_]|gstatic\.com|news\.google|og[-_]image\.png|avatar|gravatar|bbnb)", _re.I)
-    UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"}
+    UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
+          "Accept-Language": "en-US,en;q=0.9", "Referer": "https://news.google.com/"}
+    cc = a.get("country") or ""
+    min_w = 600 if cc in _HERO_THIN else 800  # >=1200 preferred via largest-wins below
+    # A reused verified photo is only replaced by a strictly larger one (unknown width = 800,
+    # the old acceptance floor), so an upgrade attempt can never make a slide worse.
+    keep_w = max(a.get("image_w") or 0, 800) if a.get("image_url") else 0
     link = a.get("link") or ""
     async with sem:
         try:
@@ -114,38 +239,37 @@ async def _hero_photo(c, a, sem):
                 if not (isinstance(u, str) and u.startswith("http") and "news.google.com" not in u):
                     return
                 pub = u
-            r = await c.get(pub, headers=UA, timeout=15)
-            if r.status_code != 200:
-                return
-            img = None
-            for pat in (r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\']([^"\']+)',
-                        r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:image',
-                        r'<meta[^>]+name=["\']twitter:image["\'][^>]+content=["\']([^"\']+)'):
-                m = _re.search(pat, r.text)
-                if m:
-                    img = urllib.parse.urljoin(str(r.url), m.group(1).replace("&amp;", "&"))
+            pages = [pub]
+            if cc in _HERO_FALLBACK:
+                # AU paywall/bot-wall (401/403) and AE/LK heavy pages often still serve a
+                # clean AMP twin with the full-size photo; tried only if the real page
+                # yields nothing acceptable.
+                pages += [pub.split("?")[0].rstrip("/") + "/amp",
+                          pub + ("&" if "?" in pub else "?") + "output=1"]
+            best = None  # (w, h, img)
+            for page in pages:
+                try:
+                    r = await c.get(page, headers=UA, timeout=15)
+                except Exception:  # noqa: BLE001
+                    continue
+                if r.status_code != 200:
+                    continue
+                for img in _hero_candidates(r.text, str(r.url), cc):
+                    got = await _hero_verify(c, img, UA, cc)
+                    if got and (best is None or (got[0], got[0] * got[1]) > (best[0], best[0] * best[1])):
+                        best = (got[0], got[1], img)
+                    if best and best[0] >= 1920:
+                        break  # already beyond hero size; verifying more only burns budget
+                if best and best[0] >= min_w:
                     break
-            if not img or _HERO_BAD_IMG.search(img):
+            if not best or best[0] < min_w or best[0] <= keep_w:
                 return
-            async with c.stream("GET", img, headers=UA, timeout=15) as ir:
-                if ir.status_code != 200 or not (ir.headers.get("content-type") or "").startswith("image/"):
-                    return
-                data = b""
-                async for chunk in ir.aiter_bytes():
-                    data += chunk
-                    if len(data) > 400_000:
-                        break
-            if len(data) < 15_000:
-                return
-            from PIL import Image
-            w, h = Image.open(io.BytesIO(data)).size
-            if w < 600 or h < 300 or w / max(h, 1) > 3.2:
-                return
-            a["image_url"] = img
+            a["image_url"] = best[2]
             a["publisher_url"] = pub
-            a["image_w"], a["image_h"] = w, h
+            a["image_w"], a["image_h"] = best[0], best[1]
         except Exception:  # noqa: BLE001 - unverified slide is dropped/filtered later, never fatal
             return
+
 
 # Phase-1 countries (owner 2026-12-30: selecting a country must show its states + real hero photos
 # like India). These resolve FIRST and in parallel; previously countries were processed one-by-one
@@ -189,13 +313,23 @@ async def _hero_resolve_photos(c, by_country):
                     old = prev.get(a.get("article_id"))
                     if old:
                         a["image_url"] = old["image_url"]
-                        if old.get("publisher_url"):
-                            a["publisher_url"] = old["publisher_url"]
+                        for k in ("publisher_url", "image_w", "image_h"):
+                            if old.get(k):
+                                a[k] = old[k]
         except Exception:  # noqa: BLE001
             pass
-        # two passes: first cap candidates; if too few verified, try the next batch too
-        for pass_cap in (cap, cap * 2):
-            todo = round_robin([a for a in arts if not a.get("image_url")], pass_cap)
+        # two passes: first cap candidates; if too few verified, try the next batch too, plus
+        # upgrade attempts for reused photos below the clarity bar (thin countries: <1200px,
+        # others: <800px). Failures are not re-tried within a run; that budget goes to new
+        # stories instead. An upgrade only replaces the old photo if strictly larger.
+        attempted = set()
+        for pass_no, pass_cap in enumerate((cap, cap * 2)):
+            missing = [a for a in arts if not a.get("image_url") and id(a) not in attempted]
+            upgrade = [a for a in arts if a.get("image_url") and a.get("image_w")
+                       and a["image_w"] < (1200 if cc in _HERO_THIN else 800)
+                       and id(a) not in attempted]
+            todo = round_robin(missing if pass_no == 0 else missing + upgrade, pass_cap)
+            attempted.update(id(a) for a in todo)
             if not todo or time.time() >= deadline:
                 break
             try:
@@ -211,15 +345,24 @@ async def _hero_resolve_photos(c, by_country):
                 uses[a["image_url"]] = uses.get(a["image_url"], 0) + 1
         for a in arts:
             if a.get("image_url") and uses[a["image_url"]] > 1:
-                a.pop("image_url", None)
+                for k in ("image_url", "image_w", "image_h", "publisher_url"):
+                    a.pop(k, None)
         verified = [a for a in arts if a.get("image_url")]
         states = {a.get("state") for a in verified}
-        total_states = len({a.get("state") for a in arts})
-        # owner: every hero slide real + instant. Drop unverified slides once >=12 verified
-        # (frontend hero threshold) with broad state coverage; never show placeholder slides.
-        if len(verified) >= 12 and len(states) >= min(8, total_states):
+        # Clearest slides first (stable: equal widths keep newest-first order; a reused photo
+        # with unknown width counts as 800, the old acceptance floor).
+        verified.sort(key=lambda a: -(a.get("image_w") or 800))
+        # owner: every hero slide real + instant, no placeholder slides. Drop unverified
+        # slides once >=8 verified remain (relaxed from >=12 + state coverage, which left
+        # thin countries like LK 4/10 and AU 9/34 showing placeholders); below 8, verified
+        # slides still lead so placeholders sit at the end of the rotation.
+        if len(verified) >= 8:
             by_country[cc] = verified
-        print(f"hero {cc}: {len(verified)}/{len(arts)} verified real photos, {len(states)} states")
+        else:
+            by_country[cc] = verified + [a for a in arts if not a.get("image_url")]
+        clear = sum(1 for a in verified if (a.get("image_w") or 0) >= 1200)
+        print(f"hero {cc}: {len(verified)}/{len(arts)} verified real photos "
+              f"({clear} >=1200px), {len(states)} states")
 
     phase1 = [cc for cc in HERO_PHASE1 if cc in by_country]
     rest = [cc for cc in sorted(by_country) if cc not in HERO_PHASE1]
