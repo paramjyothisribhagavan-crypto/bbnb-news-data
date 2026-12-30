@@ -93,6 +93,51 @@ HERO_REGIONS.setdefault("LK", {"lang": "en", "hl": "en-LK", "ceid": "LK:en", "re
 # (AU/AE/LK/NP, few verified photos) fall back to >=600px so their hero still fills with real
 # photos instead of placeholders. AU/AE/LK additionally get AMP-page + CDN-upscale fallbacks
 # (paywalls/bot-walls/thumbnail CDNs are why those three were thin: AU 9/34, AE 15/33, LK 4/10).
+
+# 2026-12-30 region disambiguation (owner: small-country hero foreign slides): generic district
+# names ("North East", "Central", "Southern" in BW/NA...) searched bare match other countries.
+# Qualify every non-IN region query with its country, quote generic names, and drop items whose
+# headline names a foreign country without naming the home country/region.
+_HERO_COUNTRY = {"AE":"United Arab Emirates","AR":"Argentina","AT":"Austria","AU":"Australia","BD":"Bangladesh",
+ "BE":"Belgium","BG":"Bulgaria","BR":"Brazil","BW":"Botswana","CA":"Canada","CH":"Switzerland","CL":"Chile",
+ "CN":"China","CO":"Colombia","CU":"Cuba","CZ":"Czechia","DE":"Deutschland","EG":"Egypt","ES":"España",
+ "ET":"Ethiopia","FR":"France","GB":"United Kingdom","GH":"Ghana","GR":"Greece","HK":"Hong Kong","HU":"Hungary",
+ "ID":"Indonesia","IE":"Ireland","IL":"Israel","IT":"Italia","JP":"Japan","KE":"Kenya","KR":"South Korea",
+ "LB":"Lebanon","LT":"Lithuania","LV":"Latvia","MA":"Morocco","MX":"México","MY":"Malaysia","NA":"Namibia",
+ "NG":"Nigeria","NL":"Nederland","NO":"Norway","NZ":"New Zealand","PE":"Peru","PH":"Philippines","PK":"Pakistan",
+ "PL":"Polska","PT":"Portugal","RO":"Romania","RS":"Serbia","RU":"Russia","SA":"Saudi Arabia","SE":"Sweden",
+ "SG":"Singapore","SI":"Slovenia","SK":"Slovakia","SN":"Senegal","TH":"Thailand","TR":"Türkiye","TW":"Taiwan",
+ "TZ":"Tanzania","UA":"Ukraine","UG":"Uganda","US":"United States","VE":"Venezuela","VN":"Vietnam",
+ "ZA":"South Africa","ZW":"Zimbabwe","NP":"Nepal","LK":"Sri Lanka"}
+_HERO_GENERIC = {"north east","north-east","northeast","north west","northwest","south east","southeast",
+ "south west","southwest","central","southern","northern","eastern","western","capital","coast",
+ "highlands","midlands","north","south","east","west"}
+_HERO_FOREIGN = ["nigeria","india","pakistan","england","scotland","wales","ireland","china","russia",
+ "ukraine","israel","gaza","america","united states","australia","canada","france","germany","spain",
+ "italy","brazil","mexico","japan","south korea","north korea","iran","iraq","afghanistan","bangladesh",
+ "sri lanka","nepal","egypt","ethiopia","kenya","ghana","zimbabwe","zambia","mozambique","angola",
+ "south africa","botswana","namibia","tanzania","uganda","turkey","saudi","qatar","dubai"]
+
+def _hero_region_query(cc, name):
+    """Country-qualified Google News query; India native-script states keep bare query."""
+    if cc == "IN":
+        return name + " when:24h"
+    country = _HERO_COUNTRY.get(cc, cc)
+    region = f'"{name}"' if name.strip().lower() in _HERO_GENERIC else name
+    return f"{region} {country} when:24h"
+
+def _hero_relevant(cc, name, title, source=""):
+    """Drop foreign-country headlines pulled in by generic region names."""
+    if cc == "IN":
+        return True
+    t = (title or "").lower()
+    home = _HERO_COUNTRY.get(cc, "").lower()
+    if home and home in t:
+        return True
+    if name.strip().lower() not in _HERO_GENERIC and name.lower() in t:
+        return True
+    return not any(f in t for f in _HERO_FOREIGN if f != home)
+
 _HERO_BAD_IMG = None
 _HERO_THIN = {"AU", "AE", "LK", "NP", "ID", "IE", "AT", "BE", "HK", "IL", "LB",
               "LV", "SI", "BW", "NA", "UG", "ZW", "EG", "LT", "RS", "SN", "TZ",
@@ -387,7 +432,7 @@ async def hero_regions(c):
         # 2026-12-30: per-region language (India: each state in its own language)
         hl = (rl + "-IN" if rl == "en" else rl) if rl else ed['hl']
         ceid = f"{cc}:{rl}" if rl else ed['ceid']
-        q = urllib.parse.quote(name + " when:24h")  # owner 2026-12-30: hero lo ekkuva news; 6h starved thin countries (NP/LK/AE 3-8 slides)
+        q = urllib.parse.quote(_hero_region_query(cc, name))  # country-qualified: generic regions must not pull foreign slides
         url = f"https://news.google.com/rss/search?q={q}&hl={urllib.parse.quote(hl)}&gl={cc}&ceid={urllib.parse.quote(ceid)}"
         async with sem:
             try:
@@ -400,6 +445,8 @@ async def hero_regions(c):
         for it in re.findall(r"<item>(.*?)</item>", r.text, flags=re.S)[:16]:
             g = lambda t: (re.search(rf"<{t}[^>]*>(.*?)</{t}>", it, flags=re.S) or [None, ""])[1]
             title, src = clean(g("title")), clean(g("source"))
+            if not _hero_relevant(cc, name, title, src):
+                continue
             if src and title.endswith(" - " + src):
                 title = title[: -len(src) - 3]
             try:
