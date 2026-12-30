@@ -385,7 +385,7 @@ async def hero_regions(c):
         # 2026-12-30: per-region language (India: each state in its own language)
         hl = (rl + "-IN" if rl == "en" else rl) if rl else ed['hl']
         ceid = f"{cc}:{rl}" if rl else ed['ceid']
-        q = urllib.parse.quote(name + " when:6h")
+        q = urllib.parse.quote(name + " when:24h")  # owner 2026-12-30: hero lo ekkuva news; 6h starved thin countries (NP/LK/AE 3-8 slides)
         url = f"https://news.google.com/rss/search?q={q}&hl={urllib.parse.quote(hl)}&gl={cc}&ceid={urllib.parse.quote(ceid)}"
         async with sem:
             try:
@@ -395,7 +395,7 @@ async def hero_regions(c):
             except Exception:  # noqa: BLE001
                 return []
         out = []
-        for it in re.findall(r"<item>(.*?)</item>", r.text, flags=re.S)[:8]:
+        for it in re.findall(r"<item>(.*?)</item>", r.text, flags=re.S)[:12]:
             g = lambda t: (re.search(rf"<{t}[^>]*>(.*?)</{t}>", it, flags=re.S) or [None, ""])[1]
             title, src = clean(g("title")), clean(g("source"))
             if src and title.endswith(" - " + src):
@@ -418,8 +418,9 @@ async def hero_regions(c):
     by_country = {}
     for (cc, ed), lists in zip(HERO_REGIONS.items(), all_lists):
         seen, arts = set(), []
+        per_region = 8 if len(lists) <= 15 else 4  # few-region countries need more per region to fill ~40 hero slides
         for l in lists:
-            for a in l[:4]:
+            for a in l[:per_region]:
                 k = a["title"].lower()[:70]
                 if k and k not in seen:
                     seen.add(k); arts.append(a)
