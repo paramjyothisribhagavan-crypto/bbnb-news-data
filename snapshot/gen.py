@@ -157,9 +157,9 @@ async def _hero_resolve_photos(c, by_country):
     """by_country: {cc: [articles]} mutated in place. Phase-1 countries first, all in parallel
     (shared semaphore), then the rest with whatever budget remains. Previous snapshot's verified
     photos are reused by article_id. Candidates are picked round-robin by state so every state gets
-    a verified photo before any state gets a second. Env: HERO_IMG_BUDGET_S (default 780),
+    a verified photo before any state gets a second. Env: HERO_IMG_BUDGET_S (default 600),
     HERO_IMG_PER_COUNTRY (default 90 for Phase-1, 40 for others, IN = all)."""
-    budget = float(os.environ.get("HERO_IMG_BUDGET_S", "780"))
+    budget = float(os.environ.get("HERO_IMG_BUDGET_S", "600"))
     per_country = int(os.environ.get("HERO_IMG_PER_COUNTRY", "90"))
     deadline = time.time() + budget
     sem = asyncio.Semaphore(24)
