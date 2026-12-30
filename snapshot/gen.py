@@ -94,8 +94,10 @@ HERO_REGIONS.setdefault("LK", {"lang": "en", "hl": "en-LK", "ceid": "LK:en", "re
 # photos instead of placeholders. AU/AE/LK additionally get AMP-page + CDN-upscale fallbacks
 # (paywalls/bot-walls/thumbnail CDNs are why those three were thin: AU 9/34, AE 15/33, LK 4/10).
 _HERO_BAD_IMG = None
-_HERO_THIN = {"AU", "AE", "LK", "NP"}       # 600px fallback accepted
-_HERO_FALLBACK = {"AU", "AE", "LK"}         # AMP + upscale + loose content-type fallbacks
+_HERO_THIN = {"AU", "AE", "LK", "NP", "ID", "IE", "AT", "BE", "HK", "IL", "LB",
+              "LV", "SI", "BW", "NA", "UG", "ZW", "EG", "LT", "RS", "SN", "TZ",
+              "MA"}  # 600px fallback accepted (thin hero files, 2026-12-30)
+_HERO_FALLBACK = _HERO_THIN - {"NP"}  # AMP + upscale + loose content-type fallbacks
 
 
 def _hero_candidates(html, base, cc):
@@ -337,7 +339,7 @@ async def _hero_resolve_photos(c, by_country):
                                        timeout=max(1, deadline - time.time()))
             except asyncio.TimeoutError:
                 pass
-            if sum(1 for a in arts if a.get("image_url")) >= 20:
+            if sum(1 for a in arts if a.get("image_url")) >= 32:
                 break
         uses = {}
         for a in arts:
@@ -369,7 +371,7 @@ async def _hero_resolve_photos(c, by_country):
     await asyncio.gather(*(one_country(cc, len(by_country[cc]) if cc == "IN" else per_country)
                            for cc in phase1))
     if rest and time.time() < deadline:
-        await asyncio.gather(*(one_country(cc, 40) for cc in rest))
+        await asyncio.gather(*(one_country(cc, 80) for cc in rest))
 
 
 async def hero_regions(c):
@@ -395,7 +397,7 @@ async def hero_regions(c):
             except Exception:  # noqa: BLE001
                 return []
         out = []
-        for it in re.findall(r"<item>(.*?)</item>", r.text, flags=re.S)[:12]:
+        for it in re.findall(r"<item>(.*?)</item>", r.text, flags=re.S)[:16]:
             g = lambda t: (re.search(rf"<{t}[^>]*>(.*?)</{t}>", it, flags=re.S) or [None, ""])[1]
             title, src = clean(g("title")), clean(g("source"))
             if src and title.endswith(" - " + src):
@@ -418,7 +420,7 @@ async def hero_regions(c):
     by_country = {}
     for (cc, ed), lists in zip(HERO_REGIONS.items(), all_lists):
         seen, arts = set(), []
-        per_region = 8 if len(lists) <= 15 else 4  # few-region countries need more per region to fill ~40 hero slides
+        per_region = 12 if len(lists) <= 15 else 6 if len(lists) <= 30 else 4  # few-region countries need more per region to fill ~40 hero slides
         for l in lists:
             for a in l[:per_region]:
                 k = a["title"].lower()[:70]
