@@ -38,8 +38,27 @@ function json(body, status = 200, extra = {}) {
 }
 const readOnly = () => json({ detail: "BBNB News is in read-only mode for now. This feature is paused." }, 503);
 
+async function gnewsUrl(u) {
+  // news.google.com/rss/articles/... -> publisher URL (same decode as backend hero_images.gnews_url).
+  // Without this, ogImage() scrapes Google News itself and returns its generic placeholder.
+  try {
+    const aid = u.split("/articles/")[1].split("?")[0];
+    const r = await fetch(`https://news.google.com/rss/articles/${aid}`, { headers: { "User-Agent": UA }, cf: { cacheTtl: 86400 } });
+    const html = await r.text();
+    const sg = html.match(/data-n-a-sg="([^"]+)"/), ts = html.match(/data-n-a-ts="([^"]+)"/);
+    if (!sg || !ts) return null;
+    const req = ["Fbv4je", `["garturlreq",[["X","X",["X","X"],null,null,1,1,"US:en",null,1,null,null,null,null,null,0,1],"X","X",1,[1,1,1],1,1,null,0,0,null,0],"${aid}",${ts[1]},"${sg[1]}"]`];
+    const r2 = await fetch("https://news.google.com/_/DotsSplashUi/data/batchexecute", {
+      method: "POST", headers: { "User-Agent": UA, "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8" },
+      body: new URLSearchParams({ "f.req": JSON.stringify([[req]]) }), cf: { cacheTtl: 86400 },
+    });
+    const out = JSON.parse(JSON.parse((await r2.text()).split("\n\n")[1])[0][2])[1];
+    return typeof out === "string" && out.startsWith("http") && !out.includes("news.google.com") ? out : null;
+  } catch (e) { return null; }
+}
 async function ogImage(u) {
   try {
+    if (u.includes("news.google.com")) u = (await gnewsUrl(u)) || u;
     const r = await fetch(u, { headers: { "User-Agent": UA, Accept: "text/html" }, redirect: "follow", cf: { cacheTtl: 86400 } });
     if (!r.ok || !(r.headers.get("content-type") || "").includes("html")) return null;
     let img = null;
