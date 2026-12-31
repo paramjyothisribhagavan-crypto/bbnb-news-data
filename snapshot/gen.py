@@ -488,8 +488,24 @@ async def _hero_resolve_photos(c, by_country):
         try:
             r = await c.get(f"https://raw.githubusercontent.com/paramjyothisribhagavan-crypto/bbnb-news-data/data/hero/{cc}.json", timeout=15)
             if r.status_code == 200:
-                prev = {x.get("article_id"): x for x in r.json().get("articles", []) if x.get("image_url")}
+                prev_arts = r.json().get("articles", [])
+                prev = {x.get("article_id"): x for x in prev_arts if x.get("image_url")}
+                # Truthful hero times (owner 2026-12-31): feeds sometimes move
+                # a story's pubDate forward on update, so a story seen hours
+                # ago reappeared as "54 min ago". Carry the earliest time we
+                # have ever seen for the same story (id or headline) forward.
+                import re as _re2
+                def _nt(x):
+                    return _re2.sub(r"[^0-9a-z\u0080-\uffff]+", "", (x.get("title") or "").lower())[:80]
+                earliest = {}
+                for x in prev_arts:
+                    for k in (x.get("article_id"), _nt(x)):
+                        if k and x.get("published_at") and (k not in earliest or x["published_at"] < earliest[k]):
+                            earliest[k] = x["published_at"]
                 for a in arts:
+                    for k in (a.get("article_id"), _nt(a)):
+                        if k in earliest and earliest[k] < (a.get("published_at") or "9999"):
+                            a["published_at"] = earliest[k]
                     old = prev.get(a.get("article_id"))
                     if old:
                         a["image_url"] = old["image_url"]
@@ -599,13 +615,27 @@ async def hero_regions(c):
                                        for cc, ed in HERO_REGIONS.items()))
     by_country = {}
     for (cc, ed), lists in zip(HERO_REGIONS.items(), all_lists):
-        seen, arts = set(), []
+        seen, arts = {}, []
         per_region = 12 if len(lists) <= 15 else 6 if len(lists) <= 30 else 4  # few-region countries need more per region to fill ~40 hero slides
+        cutoff = (datetime.now(timezone.utc).timestamp() - 24 * 3600)
         for l in lists:
             for a in l[:per_region]:
+                # old stories rotate out: nothing older than 24h in the hero
+                try:
+                    if datetime.fromisoformat(a["published_at"]).timestamp() < cutoff:
+                        continue
+                except Exception:  # noqa: BLE001
+                    continue
                 k = a["title"].lower()[:70]
-                if k and k not in seen:
-                    seen.add(k); arts.append(a)
+                if not k:
+                    continue
+                if k in seen:
+                    # same headline via another region/outlet: one slide,
+                    # earliest (truthful) published time
+                    if a["published_at"] < seen[k]["published_at"]:
+                        seen[k]["published_at"] = a["published_at"]
+                    continue
+                seen[k] = a; arts.append(a)
         arts.sort(key=lambda a: a["published_at"], reverse=True)
         by_country[cc] = arts
     await _hero_resolve_photos(c, by_country)
